@@ -30,10 +30,13 @@ from typing import Any
 import httpx
 from openbox_core.client import EvaluationClient
 from openbox_core.errors import GovernanceAPIError, OpenBoxNetworkError
+from openbox_core.errors import GovernanceRefusedError as CoreRefusedError
 from openbox_core.errors import OpenBoxAuthError as CoreAuthError
 from openbox_core.identity import AgentIdentity
 
+from openbox_citadel.config import warn_fail_hard_on_auth_error_ignored
 from openbox_citadel.types import to_server_event_type
+from openbox_citadel.verdict import GovernanceRefusedError, _refusal_from_core
 
 logger = logging.getLogger("openbox_citadel.client")
 
@@ -72,28 +75,47 @@ def _pem(value: str | None) -> str | None:
     return value
 
 
-class OpenBoxAuthError(Exception):
-    """The credential was rejected — 401 or 403.
+OpenBoxAuthError = GovernanceRefusedError
+"""The old name for a rejected credential, kept so existing imports and
+`except OpenBoxAuthError` clauses keep working. A rejected credential is now one
+kind of Core refusal, and every refusal raises `GovernanceRefusedError`."""
 
-    Its own type because it is the one API failure that must not degrade to
-    "carry on ungoverned" under `fail_open`.
+
+def _citadel_timeout(seconds: float) -> httpx.Timeout:
+    """Citadel's timeout shape for a budget of `seconds`.
+
+    Read is generous because Core's own server-side timeout on session close is
+    30s; a shorter one abandons the request before Core answers and loses the
+    terminal event. Connect stays tight: an unreachable Core should fail fast,
+    not hang.
     """
+    return httpx.Timeout(seconds, connect=min(seconds, 5.0), read=max(seconds, 60.0))
+
+
+class _CitadelAsyncClient(httpx.AsyncClient):
+    """Re-applies Citadel's timeout shape to a scalar per-request timeout.
+
+    The base client passes each evaluate attempt's budget as one number, which
+    httpx applies to connect and read alike, so the client-level shape set in
+    `_CitadelEvaluationClient._async` would never reach the evaluate call.
+    """
+
+    # ponytail: re-shapes the base SDK's scalar per-attempt timeout. Delete this
+    # class once the base client accepts an httpx.Timeout for its attempts.
+    async def post(self, url: Any, **kwargs: Any) -> httpx.Response:  # type: ignore[override]
+        timeout = kwargs.get("timeout")
+        if isinstance(timeout, int | float) and not isinstance(timeout, bool):
+            kwargs["timeout"] = _citadel_timeout(float(timeout))
+        return await super().post(url, **kwargs)
 
 
 class _CitadelEvaluationClient(EvaluationClient):
-    """The base client with Citadel's timeouts.
-
-    Read is generous because Core's own server-side timeout on session close is
-    30s; a shorter one here abandons the request before Core answers and loses
-    the terminal event. Connect stays tight — an unreachable Core should fail
-    fast, not hang. The base client takes a single scalar timeout, so this is
-    the one seam overridden.
-    """
+    """The base client with Citadel's timeouts. See `_citadel_timeout`."""
 
     def _async(self) -> Any:
         if self._async_client is None:
-            self._async_client = httpx.AsyncClient(
-                timeout=httpx.Timeout(self._timeout, connect=5.0, read=max(self._timeout, 60.0)),
+            self._async_client = _CitadelAsyncClient(
+                timeout=_citadel_timeout(self._timeout),
                 transport=self._async_transport,
             )
         return self._async_client
@@ -118,7 +140,10 @@ class GovernanceClient:
     ) -> None:
         self._api_url = api_url.rstrip("/")
         self._on_api_error = on_api_error
-        self._fail_hard_on_auth_error = fail_hard_on_auth_error
+        if not fail_hard_on_auth_error:
+            # Accepted so existing configs keep constructing, but it no longer
+            # downgrades anything: a refusal always blocks.
+            warn_fail_hard_on_auth_error_ignored(stacklevel=3)
         identity = _optional_identity(agent_did, agent_private_key)
         okta_key = _pem(okta_agent_private_key)
         if identity is not None and okta_key is not None:
@@ -154,8 +179,20 @@ class GovernanceClient:
         # this SDK's payloads have always been built leniently.
         return json.loads(json.dumps(payload, default=str))
 
-    def _auth_failure(self, path: str, exc: Exception) -> OpenBoxAuthError:
-        return OpenBoxAuthError(f"OpenBox rejected the credential on {path}: {exc}")
+    def _auth_failure(self, path: str, exc: Exception) -> GovernanceRefusedError:
+        return GovernanceRefusedError(f"OpenBox rejected the credential on {path}: {exc}")
+
+    @staticmethod
+    def _log_fail_open(event: dict[str, Any], reason: Any) -> None:
+        """A fail-open lets the action run without a policy decision. That is
+        what `fail_open` asks for, but it is never silent: ERROR here, and the
+        middleware also hands it to the host's `on_verdict` hook."""
+        logger.error(
+            "OpenBox governance unavailable for %s — action allowed without policy "
+            "evaluation (fail_open): %s",
+            event.get("event_type"),
+            reason,
+        )
 
     async def evaluate(self, event: dict[str, Any]) -> dict[str, Any] | None:
         """Send one governance event. `None` when failing open on a transport error.
@@ -167,30 +204,27 @@ class GovernanceClient:
         payload = self._plain({**event, "event_type": to_server_event_type(event.get("event_type", ""))})
         try:
             result = await self._base.aevaluate(payload)
+        except CoreRefusedError as exc:
+            # HTTP 401/402/403 or `refusal: true`: Core decided not to evaluate,
+            # and that stands whatever `on_api_error` says. A 401/403 keeps the
+            # signing reason code (e.g. method_endpoint_mismatch) in its message.
+            raise _refusal_from_core(exc) from exc
         except CoreAuthError as exc:
-            # Includes the signing/assertion rejections, which carry Core's
-            # reason code (e.g. method_endpoint_mismatch) in the message.
-            if self._fail_hard_on_auth_error:
-                raise self._auth_failure("governance/evaluate", exc) from exc
-            logger.error(
-                "OpenBox credential rejected; continuing UNGOVERNED because "
-                "fail_hard_on_auth_error is off: %s", exc
-            )
-            return None
-        except (GovernanceAPIError, OpenBoxNetworkError):
+            # Rejected before the evaluate route was reached: the workload
+            # bootstrap or the Keycloak token exchange. Same fact as a 401.
+            raise self._auth_failure("governance/evaluate", exc) from exc
+        except (GovernanceAPIError, OpenBoxNetworkError) as exc:
             # GovernanceAPIError is only raised under fail_closed. A network
             # error here is the workload bootstrap or token exchange failing,
             # which is as much a transport failure as Core being down.
             if self._on_api_error == "fail_closed":
                 raise
-            logger.warning(
-                "governance %s failed; failing open", event.get("event_type"), exc_info=True
-            )
+            self._log_fail_open(event, f"{type(exc).__name__}: {exc}")
             return None
         if result.fallback_used:
             # The base client's fail_open ALLOW. This SDK has always signalled
             # "no verdict" as None so callers cannot mistake it for a policy allow.
-            logger.warning("governance %s failed; failing open", event.get("event_type"))
+            self._log_fail_open(event, result.reason)
             return None
         return result.raw
 
@@ -215,10 +249,12 @@ class GovernanceClient:
 
         try:
             result = await self._base.apoll_approval(*key)
+        except CoreRefusedError as exc:
+            # Never "still pending": the same poll would be refused until the
+            # approval window ran out.
+            raise _refusal_from_core(exc) from exc
         except CoreAuthError as exc:
-            if self._fail_hard_on_auth_error:
-                raise self._auth_failure("governance/approval", exc) from exc
-            return None
+            raise self._auth_failure("governance/approval", exc) from exc
         except (GovernanceAPIError, OpenBoxNetworkError):
             if self._on_api_error == "fail_closed":
                 raise
@@ -242,4 +278,4 @@ class GovernanceClient:
         return data
 
 
-__all__ = ["GovernanceClient", "OpenBoxAuthError"]
+__all__ = ["GovernanceClient", "GovernanceRefusedError", "OpenBoxAuthError"]

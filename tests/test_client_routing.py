@@ -170,13 +170,19 @@ async def test_pem_with_escaped_newlines_is_accepted() -> None:
 
 async def test_wrong_route_family_is_an_auth_error_even_under_fail_open() -> None:
     core = Core(evaluate_status=403)
-    with pytest.raises(OpenBoxAuthError):
+    with pytest.raises(OpenBoxAuthError) as info:
         await _client(core, on_api_error="fail_open").evaluate(EVENT)
+    assert info.value.status_code == 403
+    assert "keycloak_workload agent may not call v1 routes" in str(info.value)
 
 
-async def test_auth_error_can_be_downgraded_deliberately() -> None:
+async def test_auth_error_can_no_longer_be_downgraded() -> None:
+    """`fail_hard_on_auth_error=False` is accepted, warns, and changes nothing."""
     core = Core(evaluate_status=401)
-    assert await _client(core, fail_hard_on_auth_error=False).evaluate(EVENT) is None
+    with pytest.warns(DeprecationWarning, match="fail_hard_on_auth_error"):
+        client = _client(core, fail_hard_on_auth_error=False)
+    with pytest.raises(OpenBoxAuthError):
+        await client.evaluate(EVENT)
 
 
 async def test_rejected_workload_token_exchange_is_an_auth_error() -> None:
