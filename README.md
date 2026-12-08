@@ -73,6 +73,33 @@ every wrapper degrades to a passthrough.
 | **Nothing dangles** | protocol: an unpaired activity orphans the session | Completion fires from `finally`, on success, exception, denial and cancellation alike |
 | **Billing is not ours** | `User_token_Usage_Logs` is the source of truth for money | The SDK reports no cost and writes no token counts |
 
+## When Core refuses, and when it is down
+
+**A refusal always blocks.** Core refuses with HTTP 401, 402 or 403, or with any
+body carrying `refusal: true`: a rejected key, a used-up evaluation quota, an
+invalid licence. The same request gets the same answer until something outside
+the SDK changes, so the action never runs, whatever `on_api_error` says, and the
+request is never retried. The host receives it as its own `deny_exc`, whose
+message carries Core's message, the `refusal_reason` and, for a quota, the
+`upgrade_url`. Without `deny_exc` it raises `GovernanceRefusedError`, a
+`GovernanceBlockedError` with `status_code`, `refusal_reason` and `upgrade_url`.
+
+**A fail-open is never silent.** `on_api_error="fail_open"` still lets an action
+run when Core is down (5xx, timeout, network error) or rejects the request as
+malformed (400, 404, 409, 413, 422). Each time, the SDK logs it at ERROR and
+calls `on_verdict` with `{"verdict": "allow", "fallback_used": True, ...}`, so a
+tracer can tell it from a policy allow.
+
+**Changed in this release.** Requires `openbox-sdk-python` ≥ 1.4.1.
+
+- `fail_hard_on_auth_error` is deprecated and has no effect. Setting it to
+  `False` used to let a rejected credential run ungoverned. It is still
+  accepted, so existing configs construct, but it emits a `DeprecationWarning`.
+- A rejected credential now reaches the host as `deny_exc` instead of
+  `OpenBoxAuthError`. `OpenBoxAuthError` is kept as another name for
+  `GovernanceRefusedError`.
+- A 402 (evaluation quota or licence) used to fail open. It now blocks.
+
 ## Layout
 
 | Module | Lines | Does |
