@@ -82,39 +82,23 @@ kind of Core refusal, and every refusal raises `GovernanceRefusedError`."""
 
 
 def _citadel_timeout(seconds: float) -> httpx.Timeout:
-    """Citadel's timeout shape for a budget of `seconds`.
+    """Citadel's timeout SHAPE for an evaluate timeout of `seconds`.
 
     Read is generous because Core's own server-side timeout on session close is
     30s; a shorter one abandons the request before Core answers and loses the
     terminal event. Connect stays tight: an unreachable Core should fail fast,
-    not hang.
+    not hang. The base client gives every attempt this shape and budgets its
+    outage retries on `seconds` (`timeout_seconds`), never on the read floor.
     """
     return httpx.Timeout(seconds, connect=min(seconds, 5.0), read=max(seconds, 60.0))
 
 
-class _CitadelAsyncClient(httpx.AsyncClient):
-    """Re-applies Citadel's timeout shape to a scalar per-request timeout.
-
-    The base client passes each evaluate attempt's budget as one number, which
-    httpx applies to connect and read alike, so the client-level shape set in
-    `_CitadelEvaluationClient._async` would never reach the evaluate call.
-    """
-
-    # ponytail: re-shapes the base SDK's scalar per-attempt timeout. Delete this
-    # class once the base client accepts an httpx.Timeout for its attempts.
-    async def post(self, url: Any, **kwargs: Any) -> httpx.Response:  # type: ignore[override]
-        timeout = kwargs.get("timeout")
-        if isinstance(timeout, int | float) and not isinstance(timeout, bool):
-            kwargs["timeout"] = _citadel_timeout(float(timeout))
-        return await super().post(url, **kwargs)
-
-
 class _CitadelEvaluationClient(EvaluationClient):
-    """The base client with Citadel's timeouts. See `_citadel_timeout`."""
+    """The base client with Citadel's timeout shape. See `_citadel_timeout`."""
 
     def _async(self) -> Any:
         if self._async_client is None:
-            self._async_client = _CitadelAsyncClient(
+            self._async_client = httpx.AsyncClient(
                 timeout=_citadel_timeout(self._timeout),
                 transport=self._async_transport,
             )
@@ -231,7 +215,10 @@ class GovernanceClient:
             # "no verdict" as None so callers cannot mistake it for a policy allow.
             self._log_fail_open(event, result.reason)
             return None
-        return result.raw
+        # The base client's exact parse is the one source of truth for the
+        # verdict: a legacy body with only `action` ("halt", "stop") carries it
+        # here, and nothing in the raw body (`arm`, a padded value) outranks it.
+        return {**result.raw, "verdict": result.verdict.value}
 
     async def poll_approval(
         self,
@@ -271,11 +258,19 @@ class GovernanceClient:
         if result is None:
             return None
 
+        # `decision` is the base client's exact parse (`action` before
+        # `verdict`, exact spelling only) and the only field the poll loop acts
+        # on: None means no decision yet — keep polling. The raw body is never
+        # re-parsed, so "rejected", " block" or "Allow" can never approve.
+        data = {
+            **result.raw,
+            "decision": result.verdict.value if result.verdict is not None else None,
+            "expired": result.expired,
+        }
         # The base client has already set `expired` from the snake_case field;
         # Core has also been seen sending the camelCase one.
-        data = dict(result.raw)
         expiration = data.get("approvalExpirationTime")
-        if not data.get("expired") and isinstance(expiration, str) and expiration.strip():
+        if not data["expired"] and isinstance(expiration, str) and expiration.strip():
             try:
                 expires_at = datetime.fromisoformat(expiration)
             except ValueError:

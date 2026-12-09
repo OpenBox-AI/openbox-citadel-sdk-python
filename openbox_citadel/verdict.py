@@ -103,10 +103,13 @@ class VerdictResult:
 def enforce_verdict(response: Any, phase: str) -> VerdictResult:
     """Map a verdict arm onto an exception, or a signal to poll.
 
-    `arm` is read before `verdict`: Core sends both and `arm` is authoritative.
-    Reading only `verdict` silently downgrades every non-allow decision.
+    `verdict` is read first. `GovernanceClient.evaluate` sets it from the base
+    SDK's exact parse, so it is always one of Core's five verdicts — including
+    for a legacy body that carried only `action`. Core does not send `arm`
+    (core `internal/content/governance.go`, `GovernanceVerdictPublicResponse`);
+    it is read only when `verdict` is absent and can never outrank it.
     """
-    arm = verdict_from_string(_field(response, "arm", "verdict"))
+    arm = verdict_from_string(_field(response, "verdict", "arm"))
     reason = _field(response, "reason")
 
     if arm == "halt":

@@ -19,8 +19,10 @@ class FakeClient:
         self.fail = False
         self.polls: list[dict[str, Any]] = []
         # A list consumed one entry per poll — lets a test script "pending,
-        # pending, approved" the way a real human decision arrives.
-        self.approval_script: list[dict[str, Any]] = [{"arm": "allow"}]
+        # pending, approved" the way a real human decision arrives. Entries are
+        # Core's approval bodies; `poll_approval` adds the `decision` the real
+        # client derives from them.
+        self.approval_script: list[dict[str, Any]] = [{"action": "allow"}]
         self.redact: Any = None
 
     async def evaluate(self, event: dict[str, Any]) -> Any:
@@ -44,10 +46,18 @@ class FakeClient:
     async def poll_approval(self, **kwargs: Any) -> Any:
         self.polls.append(kwargs)
         if not self.approval_script:
-            return {}
-        if len(self.approval_script) == 1:
-            return self.approval_script[0]
-        return self.approval_script.pop(0)
+            answer: dict[str, Any] = {}
+        elif len(self.approval_script) == 1:
+            answer = self.approval_script[0]
+        else:
+            answer = self.approval_script.pop(0)
+        # Same contract as GovernanceClient.poll_approval: the base SDK's exact
+        # parse, as `decision` (None = still pending).
+        from openbox_core.contracts.results import ApprovalResult
+
+        parsed = ApprovalResult.from_dict(answer)
+        decision = parsed.verdict.value if parsed.verdict is not None else None
+        return {**answer, "decision": decision, "expired": parsed.expired}
 
     async def close(self) -> None:
         return None

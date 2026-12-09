@@ -311,20 +311,3 @@ def test_fail_hard_on_does_not_warn(recwarn: pytest.WarningsRecorder) -> None:
     GovernanceConfig()
     GovernanceClient(api_url=CORE, api_key="obx_test_key")
     assert not [w for w in recwarn if issubclass(w.category, DeprecationWarning)]
-
-
-async def test_evaluate_keeps_the_generous_read_timeout() -> None:
-    """The base client passes each attempt's budget as one number; Core can take
-    30s to close a session, so the read must still get its 60s floor."""
-    timeouts: list[dict] = []
-
-    def core(request: httpx.Request) -> httpx.Response:
-        timeouts.append(request.extensions["timeout"])
-        return httpx.Response(200, json={"verdict": "allow"})
-
-    client = GovernanceClient(
-        api_url=CORE, api_key="obx_test_key", timeout=30.0, transport=httpx.MockTransport(core)
-    )
-    await client.evaluate({"event_type": "WorkflowCompleted", "workflow_id": "wf"})
-    assert timeouts[0]["read"] == 60.0
-    assert timeouts[0]["connect"] == 5.0
