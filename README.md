@@ -90,6 +90,14 @@ malformed (400, 404, 409, 413, 422). Each time, the SDK logs it at ERROR and
 calls `on_verdict` with `{"verdict": "allow", "fallback_used": True, ...}`, so a
 tracer can tell it from a policy allow.
 
+**These block under every policy.** A 200 with no valid verdict (anything other
+than `allow`, `constrain`, `require_approval`, `block` or `halt`, including
+`monitor`, which Core never sends) is a contract violation and blocks. A
+failure to obtain credentials, such as the workload bootstrap or the Keycloak
+token exchange being unreachable or timing out, raises the base SDK's
+`OpenBoxNetworkError`; it is never a fail-open. An approval poll without
+credentials stays pending.
+
 **Changed in this release.** Requires `openbox-sdk-python` ≥ 1.4.1.
 
 - `fail_hard_on_auth_error` is deprecated and has no effect. Setting it to

@@ -213,14 +213,19 @@ class GovernanceClient:
             # Rejected before the evaluate route was reached: the workload
             # bootstrap or the Keycloak token exchange. Same fact as a 401.
             raise self._auth_failure("governance/evaluate", exc) from exc
-        except (GovernanceAPIError, OpenBoxNetworkError) as exc:
-            # GovernanceAPIError is only raised under fail_closed. A network
-            # error here is the workload bootstrap or token exchange failing,
-            # which is as much a transport failure as Core being down.
-            if self._on_api_error == "fail_closed":
-                raise
-            self._log_fail_open(event, f"{type(exc).__name__}: {exc}")
-            return None
+        except OpenBoxNetworkError:
+            # The workload bootstrap or the Keycloak token exchange was
+            # unreachable or timed out: no credential to evaluate with. A
+            # failure to obtain credentials blocks under every policy, so it
+            # raises — never "carry on ungoverned".
+            logger.exception(
+                "OpenBox credentials unavailable for %s — action blocked",
+                event.get("event_type"),
+            )
+            raise
+        except GovernanceAPIError:
+            # Only raised under fail_closed, after the base client's retries.
+            raise
         if result.fallback_used:
             # The base client's fail_open ALLOW. This SDK has always signalled
             # "no verdict" as None so callers cannot mistake it for a policy allow.
@@ -255,7 +260,11 @@ class GovernanceClient:
             raise _refusal_from_core(exc) from exc
         except CoreAuthError as exc:
             raise self._auth_failure("governance/approval", exc) from exc
-        except (GovernanceAPIError, OpenBoxNetworkError):
+        except OpenBoxNetworkError:
+            # No credential to ask with: still pending, never approved.
+            logger.warning("approval poll could not obtain credentials", exc_info=True)
+            return None
+        except GovernanceAPIError:
             if self._on_api_error == "fail_closed":
                 raise
             return None

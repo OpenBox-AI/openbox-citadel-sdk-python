@@ -258,7 +258,7 @@ async def test_fail_closed_outage_still_raises() -> None:
 # ── normal verdicts are unchanged ───────────────────────────────────
 
 
-@pytest.mark.parametrize("arm", ["allow", "monitor", "constrain"])
+@pytest.mark.parametrize("arm", ["allow", "constrain"])
 async def test_proceeding_verdicts_run_the_tool_and_report_the_raw_verdict(arm: str) -> None:
     verdict = {"verdict": arm, "reason": "policy says so", "trust_tier": 2}
     seen: list[tuple[str, dict]] = []
@@ -268,6 +268,20 @@ async def test_proceeding_verdicts_run_the_tool_and_report_the_raw_verdict(arm: 
     assert tool.runs == 1
     assert [response for _, response in seen] == [verdict, verdict]
     assert all("fallback_used" not in response for _, response in seen)
+
+
+@pytest.mark.parametrize("arm", ["monitor", "deny", None])
+async def test_a_verdict_core_never_sends_blocks(arm: Any) -> None:
+    """Core's verdict is one of allow/constrain/require_approval/block/halt
+    (core content/governance.go, Verdict.MarshalJSON). Anything else in a 200 —
+    including `monitor` — is a contract violation the base client turns into a
+    BLOCK in every mode, so this SDK's `monitor` arm is no longer reachable
+    from Core."""
+    mw = _middleware(Core((200, {"verdict": arm, "reason": "drift"})))
+    tool = Tool()
+    with pytest.raises(Denied):
+        await mw.govern(Decl("Apollo"), tool)({}, Ctx())
+    assert tool.runs == 0
 
 
 @pytest.mark.parametrize("arm", ["block", "halt"])
