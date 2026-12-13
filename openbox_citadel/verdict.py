@@ -28,6 +28,31 @@ class GovernanceBlockedError(Exception):
         self.patch = patch
 
 
+class GovernanceRefusedError(GovernanceBlockedError):
+    """Core refused to evaluate at all: HTTP 401/402/403, or a body with `refusal: true`.
+
+    A rejected key, a used-up evaluation quota, an invalid licence. The same
+    request gets the same answer until something outside the SDK changes, so it
+    always blocks: `on_api_error` does not apply, and `fail_hard_on_auth_error`
+    no longer downgrades it. It is a block like any other, so the host receives
+    it as `deny_exc`. The message carries Core's own message, the
+    `refusal_reason`, the status and the `upgrade_url` when Core sent one.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int | None = None,
+        refusal_reason: str | None = None,
+        upgrade_url: str | None = None,
+    ) -> None:
+        super().__init__("block", message)
+        self.status_code = status_code
+        self.refusal_reason = refusal_reason
+        self.upgrade_url = upgrade_url
+
+
 class GuardrailsValidationError(Exception):
     def __init__(self, reasons: list[str]) -> None:
         super().__init__("; ".join(reasons) if reasons else "Guardrails validation failed")
@@ -78,10 +103,13 @@ class VerdictResult:
 def enforce_verdict(response: Any, phase: str) -> VerdictResult:
     """Map a verdict arm onto an exception, or a signal to poll.
 
-    `arm` is read before `verdict`: Core sends both and `arm` is authoritative.
-    Reading only `verdict` silently downgrades every non-allow decision.
+    `verdict` is read first. `GovernanceClient.evaluate` sets it from the base
+    SDK's exact parse, so it is always one of Core's five verdicts — including
+    for a legacy body that carried only `action`. Core does not send `arm`
+    (core `internal/content/governance.go`, `GovernanceVerdictPublicResponse`);
+    it is read only when `verdict` is absent and can never outrank it.
     """
-    arm = verdict_from_string(_field(response, "arm", "verdict"))
+    arm = verdict_from_string(_field(response, "verdict", "arm"))
     reason = _field(response, "reason")
 
     if arm == "halt":
@@ -152,6 +180,10 @@ def _from_core_error(exc: BaseException) -> BaseException | None:
     """
     from openbox_core import errors as core
 
+    if isinstance(exc, core.GovernanceRefusedError):
+        # Before the blocked branch: it is a subclass, and the refusal fields
+        # are what tell a revoked key from a used-up quota.
+        return _refusal_from_core(exc)
     if isinstance(exc, core.GovernanceHaltError):
         translated: BaseException = GovernanceHaltError(str(exc))
     elif isinstance(exc, core.GovernanceBlockedError):
@@ -170,6 +202,18 @@ def _from_core_error(exc: BaseException) -> BaseException | None:
     return translated
 
 
+def _refusal_from_core(exc: Any) -> GovernanceRefusedError:
+    """The base SDK's `GovernanceRefusedError` as this SDK's own, fields intact."""
+    refused = GovernanceRefusedError(
+        getattr(exc, "reason", None) or str(exc),
+        status_code=getattr(exc, "status_code", None),
+        refusal_reason=getattr(exc, "refusal_reason", None),
+        upgrade_url=getattr(exc, "upgrade_url", None),
+    )
+    refused.__cause__ = exc
+    return refused
+
+
 def format_activity_rejected_message(reason: Any) -> str:
     """Avoids the "Activity rejected: Activity rejected" that inline formatting produced."""
     trimmed = reason.strip() if isinstance(reason, str) else ""
@@ -180,6 +224,7 @@ __all__ = [
     "GovernanceBlockedError",
     "GovernanceError",
     "GovernanceHaltError",
+    "GovernanceRefusedError",
     "GuardrailsValidationError",
     "VerdictResult",
     "enforce_verdict",

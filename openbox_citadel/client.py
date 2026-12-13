@@ -29,11 +29,15 @@ from typing import Any
 
 import httpx
 from openbox_core.client import EvaluationClient
+from openbox_core.contracts.results import Verdict
 from openbox_core.errors import GovernanceAPIError, OpenBoxNetworkError
+from openbox_core.errors import GovernanceRefusedError as CoreRefusedError
 from openbox_core.errors import OpenBoxAuthError as CoreAuthError
 from openbox_core.identity import AgentIdentity
 
+from openbox_citadel.config import warn_fail_hard_on_auth_error_ignored
 from openbox_citadel.types import to_server_event_type
+from openbox_citadel.verdict import GovernanceRefusedError, _refusal_from_core
 
 logger = logging.getLogger("openbox_citadel.client")
 
@@ -72,28 +76,31 @@ def _pem(value: str | None) -> str | None:
     return value
 
 
-class OpenBoxAuthError(Exception):
-    """The credential was rejected — 401 or 403.
+OpenBoxAuthError = GovernanceRefusedError
+"""The old name for a rejected credential, kept so existing imports and
+`except OpenBoxAuthError` clauses keep working. A rejected credential is now one
+kind of Core refusal, and every refusal raises `GovernanceRefusedError`."""
 
-    Its own type because it is the one API failure that must not degrade to
-    "carry on ungoverned" under `fail_open`.
+
+def _citadel_timeout(seconds: float) -> httpx.Timeout:
+    """Citadel's timeout SHAPE for an evaluate timeout of `seconds`.
+
+    Read is generous because Core's own server-side timeout on session close is
+    30s; a shorter one abandons the request before Core answers and loses the
+    terminal event. Connect stays tight: an unreachable Core should fail fast,
+    not hang. The base client gives every attempt this shape and budgets its
+    outage retries on `seconds` (`timeout_seconds`), never on the read floor.
     """
+    return httpx.Timeout(seconds, connect=min(seconds, 5.0), read=max(seconds, 60.0))
 
 
 class _CitadelEvaluationClient(EvaluationClient):
-    """The base client with Citadel's timeouts.
-
-    Read is generous because Core's own server-side timeout on session close is
-    30s; a shorter one here abandons the request before Core answers and loses
-    the terminal event. Connect stays tight — an unreachable Core should fail
-    fast, not hang. The base client takes a single scalar timeout, so this is
-    the one seam overridden.
-    """
+    """The base client with Citadel's timeout shape. See `_citadel_timeout`."""
 
     def _async(self) -> Any:
         if self._async_client is None:
             self._async_client = httpx.AsyncClient(
-                timeout=httpx.Timeout(self._timeout, connect=5.0, read=max(self._timeout, 60.0)),
+                timeout=_citadel_timeout(self._timeout),
                 transport=self._async_transport,
             )
         return self._async_client
@@ -118,7 +125,10 @@ class GovernanceClient:
     ) -> None:
         self._api_url = api_url.rstrip("/")
         self._on_api_error = on_api_error
-        self._fail_hard_on_auth_error = fail_hard_on_auth_error
+        if not fail_hard_on_auth_error:
+            # Accepted so existing configs keep constructing, but it no longer
+            # downgrades anything: a refusal always blocks.
+            warn_fail_hard_on_auth_error_ignored(stacklevel=3)
         identity = _optional_identity(agent_did, agent_private_key)
         okta_key = _pem(okta_agent_private_key)
         if identity is not None and okta_key is not None:
@@ -154,8 +164,20 @@ class GovernanceClient:
         # this SDK's payloads have always been built leniently.
         return json.loads(json.dumps(payload, default=str))
 
-    def _auth_failure(self, path: str, exc: Exception) -> OpenBoxAuthError:
-        return OpenBoxAuthError(f"OpenBox rejected the credential on {path}: {exc}")
+    def _auth_failure(self, path: str, exc: Exception) -> GovernanceRefusedError:
+        return GovernanceRefusedError(f"OpenBox rejected the credential on {path}: {exc}")
+
+    @staticmethod
+    def _log_fail_open(event: dict[str, Any], reason: Any) -> None:
+        """A fail-open lets the action run without a policy decision. That is
+        what `fail_open` asks for, but it is never silent: ERROR here, and the
+        middleware also hands it to the host's `on_verdict` hook."""
+        logger.error(
+            "OpenBox governance unavailable for %s — action allowed without policy "
+            "evaluation (fail_open): %s",
+            event.get("event_type"),
+            reason,
+        )
 
     async def evaluate(self, event: dict[str, Any]) -> dict[str, Any] | None:
         """Send one governance event. `None` when failing open on a transport error.
@@ -167,32 +189,41 @@ class GovernanceClient:
         payload = self._plain({**event, "event_type": to_server_event_type(event.get("event_type", ""))})
         try:
             result = await self._base.aevaluate(payload)
+        except CoreRefusedError as exc:
+            # HTTP 401/402/403 or `refusal: true`: Core decided not to evaluate,
+            # and that stands whatever `on_api_error` says. A 401/403 keeps the
+            # signing reason code (e.g. method_endpoint_mismatch) in its message.
+            raise _refusal_from_core(exc) from exc
         except CoreAuthError as exc:
-            # Includes the signing/assertion rejections, which carry Core's
-            # reason code (e.g. method_endpoint_mismatch) in the message.
-            if self._fail_hard_on_auth_error:
-                raise self._auth_failure("governance/evaluate", exc) from exc
-            logger.error(
-                "OpenBox credential rejected; continuing UNGOVERNED because "
-                "fail_hard_on_auth_error is off: %s", exc
+            # Rejected before the evaluate route was reached: the workload
+            # bootstrap or the Keycloak token exchange. Same fact as a 401.
+            raise self._auth_failure("governance/evaluate", exc) from exc
+        except OpenBoxNetworkError:
+            # The workload bootstrap or the Keycloak token exchange was
+            # unreachable or timed out: no credential to evaluate with. A
+            # failure to obtain credentials blocks under every policy, so it
+            # raises — never "carry on ungoverned".
+            logger.exception(
+                "OpenBox credentials unavailable for %s — action blocked",
+                event.get("event_type"),
             )
+            raise
+        except GovernanceAPIError:
+            # Only raised under fail_closed, after the base client's retries.
+            raise
+        if result.fallback_used and result.verdict is Verdict.ALLOW and not result.raw:
+            # The base client's own fail_open ALLOW: no Core response at all.
+            # This SDK has always signalled "no verdict" as None so callers
+            # cannot mistake it for a policy allow. Core also sets
+            # `fallback_used` when it fails closed itself (a checker errored ->
+            # BLOCK/HALT/REQUIRE_APPROVAL); that is Core's verdict and is
+            # enforced below like any other.
+            self._log_fail_open(event, result.reason)
             return None
-        except (GovernanceAPIError, OpenBoxNetworkError):
-            # GovernanceAPIError is only raised under fail_closed. A network
-            # error here is the workload bootstrap or token exchange failing,
-            # which is as much a transport failure as Core being down.
-            if self._on_api_error == "fail_closed":
-                raise
-            logger.warning(
-                "governance %s failed; failing open", event.get("event_type"), exc_info=True
-            )
-            return None
-        if result.fallback_used:
-            # The base client's fail_open ALLOW. This SDK has always signalled
-            # "no verdict" as None so callers cannot mistake it for a policy allow.
-            logger.warning("governance %s failed; failing open", event.get("event_type"))
-            return None
-        return result.raw
+        # The base client's exact parse is the one source of truth for the
+        # verdict: a legacy body with only `action` ("halt", "stop") carries it
+        # here, and nothing in the raw body (`arm`, a padded value) outranks it.
+        return {**result.raw, "verdict": result.verdict.value}
 
     async def poll_approval(
         self,
@@ -215,22 +246,36 @@ class GovernanceClient:
 
         try:
             result = await self._base.apoll_approval(*key)
+        except CoreRefusedError as exc:
+            # Never "still pending": the same poll would be refused until the
+            # approval window ran out.
+            raise _refusal_from_core(exc) from exc
         except CoreAuthError as exc:
-            if self._fail_hard_on_auth_error:
-                raise self._auth_failure("governance/approval", exc) from exc
+            raise self._auth_failure("governance/approval", exc) from exc
+        except OpenBoxNetworkError:
+            # No credential to ask with: still pending, never approved.
+            logger.warning("approval poll could not obtain credentials", exc_info=True)
             return None
-        except (GovernanceAPIError, OpenBoxNetworkError):
+        except GovernanceAPIError:
             if self._on_api_error == "fail_closed":
                 raise
             return None
         if result is None:
             return None
 
+        # `decision` is the base client's exact parse (`action` before
+        # `verdict`, exact spelling only) and the only field the poll loop acts
+        # on: None means no decision yet — keep polling. The raw body is never
+        # re-parsed, so "rejected", " block" or "Allow" can never approve.
+        data = {
+            **result.raw,
+            "decision": result.verdict.value if result.verdict is not None else None,
+            "expired": result.expired,
+        }
         # The base client has already set `expired` from the snake_case field;
         # Core has also been seen sending the camelCase one.
-        data = dict(result.raw)
         expiration = data.get("approvalExpirationTime")
-        if not data.get("expired") and isinstance(expiration, str) and expiration.strip():
+        if not data["expired"] and isinstance(expiration, str) and expiration.strip():
             try:
                 expires_at = datetime.fromisoformat(expiration)
             except ValueError:
@@ -242,4 +287,4 @@ class GovernanceClient:
         return data
 
 
-__all__ = ["GovernanceClient", "OpenBoxAuthError"]
+__all__ = ["GovernanceClient", "GovernanceRefusedError", "OpenBoxAuthError"]

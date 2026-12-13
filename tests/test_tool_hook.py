@@ -16,6 +16,13 @@ from tests.conftest import Ctx, Decl
 from tests.doubles import Denied, FakeClient
 
 
+class Halted(Exception):
+    """Stands in for Citadel's halt type."""
+
+    def __init__(self, msg: str, ctx: object = None) -> None:
+        super().__init__(msg)
+
+
 async def _tool(args, ctx):
     return {"ok": True}
 
@@ -148,6 +155,30 @@ async def test_abort_flag_triggers_approval_even_without_an_exception(
     assert await mw.govern(Decl("Sneaky"), swallows)({}, Ctx()) == "looks fine"
     assert len(attempts) == 2, "must re-run after approval"
     assert len(client.polls) == 1
+
+
+@pytest.mark.parametrize("halt_exc", [None, Halted], ids=["deny_exc", "halt_exc"])
+async def test_mid_call_approval_rejected_reaches_the_host_type(
+    mw, client: FakeClient, halt_exc: type | None
+) -> None:
+    """A hook that needs approval mid-call, then a human says no: the host gets
+    its own type, as for a rejection at tool start (a rejection is a halt, so
+    halt_exc when the host supplies one, else deny_exc), and the activity is
+    closed."""
+    from openbox_core.errors import GovernanceBlockedError as CoreBlocked
+
+    mw._options.halt_exc = halt_exc
+    expected = halt_exc or Denied
+    client.approval_script = [{"action": "block", "reason": "no"}]
+
+    async def needs_approval(args, ctx):
+        raise CoreBlocked("require_approval", "hook needs approval")
+
+    await mw.before_turn(goal="g")
+    with pytest.raises(expected):
+        await mw.govern(Decl("Wire"), needs_approval)({}, Ctx())
+    closes = [e for e in client.of_type("ActivityCompleted") if e["activity_type"] == "Wire"]
+    assert len(closes) == 1 and closes[0]["status"] == "failed"
 
 
 # ── redaction ───────────────────────────────────────────────────────

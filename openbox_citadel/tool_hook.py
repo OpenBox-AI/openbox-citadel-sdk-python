@@ -112,23 +112,31 @@ async def handle_tool_call(
                 break
             except BaseException as exc:  # noqa: BLE001 — re-raised or retried
                 hook_error = unwrap_governance_error(exc)
+                failure: BaseException
                 if (
                     isinstance(hook_error, GovernanceBlockedError)
                     and hook_error.verdict == "require_approval"
                 ):
-                    await poll_approval_or_halt(mw, activity_id, tool_name)
-                    mark_activity_approved(activity_id)
-                    clear_activity_abort(activity_id)
-                    continue
-
-                # Prefer the reason recorded at the moment of the abort: a
-                # governance error raised inside an instrumented call surfaces
-                # through whatever client made it, and most wrap it in a generic
-                # transport error that buries the real cause.
-                reason = activity_abort_reason(activity_id)
-                failure: BaseException = (
-                    GovernanceHaltError(reason) if reason is not None else (hook_error or exc)
-                )
+                    try:
+                        await poll_approval_or_halt(mw, activity_id, tool_name)
+                    except BaseException as denied:  # noqa: BLE001 — closed and raised below
+                        # Rejected, expired, timed out or refused: the same stop
+                        # as any other, so it is closed and reaches the host as
+                        # its own deny_exc / halt_exc below.
+                        failure = denied
+                    else:
+                        mark_activity_approved(activity_id)
+                        clear_activity_abort(activity_id)
+                        continue
+                else:
+                    # Prefer the reason recorded at the moment of the abort: a
+                    # governance error raised inside an instrumented call
+                    # surfaces through whatever client made it, and most wrap it
+                    # in a generic transport error that buries the real cause.
+                    reason = activity_abort_reason(activity_id)
+                    failure = (
+                        GovernanceHaltError(reason) if reason is not None else (hook_error or exc)
+                    )
                 if mw._config.send_tool_end_event and not is_activity_approved(activity_id):
                     await mw._evaluate(
                         build_event(

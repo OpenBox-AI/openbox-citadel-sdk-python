@@ -170,13 +170,19 @@ async def test_pem_with_escaped_newlines_is_accepted() -> None:
 
 async def test_wrong_route_family_is_an_auth_error_even_under_fail_open() -> None:
     core = Core(evaluate_status=403)
-    with pytest.raises(OpenBoxAuthError):
+    with pytest.raises(OpenBoxAuthError) as info:
         await _client(core, on_api_error="fail_open").evaluate(EVENT)
+    assert info.value.status_code == 403
+    assert "keycloak_workload agent may not call v1 routes" in str(info.value)
 
 
-async def test_auth_error_can_be_downgraded_deliberately() -> None:
+async def test_auth_error_can_no_longer_be_downgraded() -> None:
+    """`fail_hard_on_auth_error=False` is accepted, warns, and changes nothing."""
     core = Core(evaluate_status=401)
-    assert await _client(core, fail_hard_on_auth_error=False).evaluate(EVENT) is None
+    with pytest.warns(DeprecationWarning, match="fail_hard_on_auth_error"):
+        client = _client(core, fail_hard_on_auth_error=False)
+    with pytest.raises(OpenBoxAuthError):
+        await client.evaluate(EVENT)
 
 
 async def test_rejected_workload_token_exchange_is_an_auth_error() -> None:
@@ -194,10 +200,63 @@ async def test_server_error_fails_open_as_none_and_closed_as_raise() -> None:
         await _client(Core(evaluate_status=500), on_api_error="fail_closed").evaluate(EVENT)
 
 
-async def test_unreachable_workload_bootstrap_fails_open_not_downgraded() -> None:
+@pytest.mark.parametrize("on_api_error", ["fail_open", "fail_closed"])
+async def test_unreachable_workload_bootstrap_blocks_not_downgraded(on_api_error: str) -> None:
+    """No credential to evaluate with: blocks under every policy, never runs
+    ungoverned and never downgrades to v1. An approval poll stays pending."""
+    from openbox_core.errors import OpenBoxNetworkError
+
     core = Core(bootstrap_status=503)
-    assert await _client(core, workload_private_key=WORKLOAD_PEM).evaluate(EVENT) is None
+    client = _client(core, workload_private_key=WORKLOAD_PEM, on_api_error=on_api_error)
+    with pytest.raises(OpenBoxNetworkError, match="bootstrap"):
+        await client.evaluate(EVENT)
+    assert (
+        await client.poll_approval(workflow_id="wf-1", run_id="run-1", activity_id="act-1")
+        is None
+    )
     assert "/api/v1/governance/evaluate" not in core.paths()
+    assert "/api/v3/governance/evaluate" not in core.paths()
+
+
+@pytest.mark.parametrize("on_api_error", ["fail_open", "fail_closed"])
+async def test_workload_token_exchange_timeout_blocks(on_api_error: str) -> None:
+    class SlowKeycloak(Core):
+        def __call__(self, request: httpx.Request) -> httpx.Response:
+            if request.url.path.endswith("/protocol/openid-connect/token"):
+                self.requests.append(request)
+                raise httpx.ReadTimeout("keycloak timed out")
+            return super().__call__(request)
+
+    from openbox_core.errors import OpenBoxNetworkError
+
+    core = SlowKeycloak()
+    client = _client(core, workload_private_key=WORKLOAD_PEM, on_api_error=on_api_error)
+    with pytest.raises(OpenBoxNetworkError, match="token exchange"):
+        await client.evaluate(EVENT)
+    assert "/api/v3/governance/evaluate" not in core.paths()
+
+
+@pytest.mark.parametrize("on_api_error", ["fail_open", "fail_closed"])
+@pytest.mark.parametrize("body", [{}, {"verdict": "deny"}, {"verdict": None}])
+async def test_malformed_200_blocks(on_api_error: str, body: dict) -> None:
+    """A 200 with no valid verdict is a contract violation: the base client
+    answers BLOCK in every mode, never a fail-open None."""
+    result = await _client(Core(evaluate_body=body), on_api_error=on_api_error).evaluate(EVENT)
+    assert result is not None
+    assert result["verdict"] == "block"
+
+
+async def test_rejected_credential_is_still_the_base_auth_error() -> None:
+    """Published citadel 0.2.0 catches the base's OpenBoxAuthError on a 401/403;
+    the base refusal it now gets is still one, so 0.2.0 keeps blocking."""
+    from openbox_core.errors import GovernanceRefusedError as CoreRefusedError
+    from openbox_core.errors import OpenBoxAuthError as CoreAuthError
+
+    with pytest.raises(OpenBoxAuthError) as info:
+        await _client(Core(evaluate_status=401)).evaluate(EVENT)
+    cause = info.value.__cause__
+    assert isinstance(cause, CoreRefusedError)
+    assert isinstance(cause, CoreAuthError)
 
 
 async def test_approval_poll_keys_on_approval_id_over_v3() -> None:
