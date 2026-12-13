@@ -65,6 +65,16 @@ async def test_expired_approval_halts(mw, client: FakeClient) -> None:
         await mw.govern(Decl("Wire"), _tool)({}, Ctx())
 
 
+async def test_allow_arriving_with_expired_is_approved(mw, client: FakeClient) -> None:
+    """The human approved before the approval expired; the expiry flag arriving
+    on the same answer does not undo that (PROD-1246, base ApprovalPoller)."""
+    client.verdicts = {"Wire": "require_approval"}
+    client.approval_script = [{"action": "allow", "expired": True}]
+
+    await mw.before_turn(goal="g")
+    assert await mw.govern(Decl("Wire"), _tool)({}, Ctx()) == "sent"
+
+
 async def test_approval_wait_is_bounded(mw, client: FakeClient) -> None:
     """Citadel's SPA aborts a silent stream at 90s."""
     client.verdicts = {"Slow": "require_approval"}
