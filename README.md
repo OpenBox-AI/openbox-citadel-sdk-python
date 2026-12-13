@@ -98,7 +98,7 @@ token exchange being unreachable or timing out, raises the base SDK's
 `OpenBoxNetworkError`; it is never a fail-open. An approval poll without
 credentials stays pending.
 
-**Changed in this release.** Requires `openbox-sdk-python` ≥ 1.4.1.
+**Changed in this release.** Requires `openbox-sdk-python` ≥ 1.5.0.
 
 - `fail_hard_on_auth_error` is deprecated and has no effect. Setting it to
   `False` used to let a rejected credential run ungoverned. It is still

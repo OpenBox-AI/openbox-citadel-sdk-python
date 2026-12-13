@@ -24,15 +24,15 @@ dependencies = [
     # zero spans. That is precisely the failure this SDK is meant to avoid, so
     # the extra is declared rather than left to the installer.
     #
-    # 1.4.1 is the floor because it is the first base release that raises
+    # 1.5.0 is the floor because it is the first base release that raises
     # GovernanceRefusedError for a Core refusal (HTTP 401/402/403 or
     # `refusal: true`), which this SDK maps onto the host's deny_exc.
-    "openbox-sdk-python[http]>=1.4.1,<2",
+    "openbox-sdk-python[http]>=1.5.0,<2",
 ]
 
 [project.optional-dependencies]
 # Only needed when a host passes instrument_databases=True.
-db = ["openbox-sdk-python[db]>=1.4.1,<2"]
+db = ["openbox-sdk-python[db]>=1.5.0,<2"]
 dev = [
     "pytest>=8.0.0",
     "pytest-asyncio>=0.23.0",
