@@ -29,6 +29,7 @@ from typing import Any
 
 import httpx
 from openbox_core.client import EvaluationClient
+from openbox_core.contracts.results import Verdict
 from openbox_core.errors import GovernanceAPIError, OpenBoxNetworkError
 from openbox_core.errors import GovernanceRefusedError as CoreRefusedError
 from openbox_core.errors import OpenBoxAuthError as CoreAuthError
@@ -210,9 +211,13 @@ class GovernanceClient:
         except GovernanceAPIError:
             # Only raised under fail_closed, after the base client's retries.
             raise
-        if result.fallback_used:
-            # The base client's fail_open ALLOW. This SDK has always signalled
-            # "no verdict" as None so callers cannot mistake it for a policy allow.
+        if result.fallback_used and result.verdict is Verdict.ALLOW and not result.raw:
+            # The base client's own fail_open ALLOW: no Core response at all.
+            # This SDK has always signalled "no verdict" as None so callers
+            # cannot mistake it for a policy allow. Core also sets
+            # `fallback_used` when it fails closed itself (a checker errored ->
+            # BLOCK/HALT/REQUIRE_APPROVAL); that is Core's verdict and is
+            # enforced below like any other.
             self._log_fail_open(event, result.reason)
             return None
         # The base client's exact parse is the one source of truth for the

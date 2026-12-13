@@ -11,12 +11,20 @@ class Denied(Exception):
 
 
 class FakeClient:
-    """Records events; returns scripted verdicts and approval responses."""
+    """Records events; returns scripted verdicts and approval responses.
+
+    Same contract as `GovernanceClient.evaluate`: a Core answer comes back as a
+    dict carrying `verdict` (never only `arm`, which Core does not send), and
+    the client's own fail-open comes back as None (`fail_open = True`). A
+    scripted Core answer with `fallback_used: true` (Core failing closed
+    itself) is passed through as Core's verdict, as the real client does.
+    """
 
     def __init__(self) -> None:
         self.events: list[dict[str, Any]] = []
         self.verdicts: dict[str, Any] = {}
         self.fail = False
+        self.fail_open = False
         self.polls: list[dict[str, Any]] = []
         # A list consumed one entry per poll — lets a test script "pending,
         # pending, approved" the way a real human decision arrives. Entries are
@@ -29,10 +37,12 @@ class FakeClient:
         self.events.append(event)
         if self.fail:
             raise RuntimeError("network down")
+        if self.fail_open:
+            return None
         key = event.get("activity_type") or event.get("event_type")
         scripted = self.verdicts.get(key)
         response: dict[str, Any] = dict(scripted) if isinstance(scripted, dict) else {
-            "arm": scripted or "allow"
+            "verdict": scripted or "allow"
         }
         response.setdefault("reason", "test")
         if self.redact is not None and event.get("event_type") == "ActivityStarted":

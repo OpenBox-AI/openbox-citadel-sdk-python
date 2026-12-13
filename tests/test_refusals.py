@@ -255,6 +255,53 @@ async def test_fail_closed_outage_still_raises() -> None:
     assert tool.runs == 0
 
 
+# ── Core's own fail-closed verdicts ─────────────────────────────────
+#
+# When a checker inside Core fails (policy, guardrails, behaviour), Core itself
+# fails closed: it answers BLOCK, HALT or REQUIRE_APPROVAL with
+# `fallback_used: true` (core governance_verdict_aggregation.go,
+# policy.go policyFailClosed). That is Core's decision, not the client's
+# fail-open, and it must be enforced under every on_api_error.
+
+
+@pytest.mark.parametrize("on_api_error", ["fail_open", "fail_closed"])
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"verdict": "block", "fallback_used": True, "reason": "policy evaluation unavailable"},
+        {"verdict": "halt", "fallback_used": True, "reason": "OPA down"},
+    ],
+    ids=["block", "halt"],
+)
+async def test_core_fail_closed_verdict_with_fallback_used_denies(
+    body: dict, on_api_error: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    seen: list[tuple[str, dict]] = []
+    mw = _middleware(
+        Core((200, body)),
+        on_api_error=on_api_error,
+        on_verdict=lambda kind, response: seen.append((kind, response)),
+    )
+    tool = Tool()
+    with caplog.at_level(logging.ERROR), pytest.raises(Denied, match=body["reason"]):
+        await mw.govern(Decl("Apollo"), tool)({}, Ctx())
+    assert tool.runs == 0
+    assert seen and seen[0][1]["verdict"] == body["verdict"]
+    assert not [r for r in caplog.records if "action allowed without policy" in r.getMessage()]
+
+
+async def test_core_require_approval_with_fallback_used_waits_for_a_human() -> None:
+    core = Core(
+        (200, {"verdict": "require_approval", "approval_id": "ap-1", "fallback_used": True}),
+        approval=(200, {"action": "block", "reason": "human said no"}),
+    )
+    tool = Tool()
+    with pytest.raises(Denied, match="human said no"):
+        await _middleware(core).govern(Decl("Apollo"), tool)({}, Ctx())
+    assert tool.runs == 0
+    assert core.count("/approval") == 1
+
+
 # ── normal verdicts are unchanged ───────────────────────────────────
 
 

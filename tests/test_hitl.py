@@ -26,7 +26,7 @@ async def test_pending_poll_is_not_an_approval(mw, client: FakeClient) -> None:
 
 async def test_poll_uses_the_core_approval_id(mw, client: FakeClient) -> None:
     """Core keys the approval by its own id, not our activity id."""
-    client.verdicts = {"Wire": {"arm": "require_approval", "approval_id": "apr_123"}}
+    client.verdicts = {"Wire": {"verdict": "require_approval", "approval_id": "apr_123"}}
     await mw.before_turn(goal="g")
     await mw.govern(Decl("Wire"), _tool)({}, Ctx())
 
