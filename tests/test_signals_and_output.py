@@ -12,6 +12,66 @@ async def _tool(args, ctx):
     return "ok"
 
 
+# ── WorkflowStarted ─────────────────────────────────────────────────
+# The session-start verdict is enforced before the turn runs, the same rule
+# the CrewAI and LangGraph SDKs apply. WorkflowStarted's activity_type is the
+# workflow_type ("chat").
+
+
+@pytest.mark.parametrize("verdict", ["block", "halt"])
+async def test_workflow_started_stop_ends_the_turn(mw, client: FakeClient, verdict: str) -> None:
+    client.verdicts = {"chat": {"verdict": verdict, "reason": "agent retired"}}
+    with pytest.raises(Denied, match="agent retired"):
+        await mw.before_turn(goal="g")
+    closes = client.of_type("WorkflowFailed")
+    # A HALT has already terminated the run on Core; a BLOCK leaves it open,
+    # so the SDK closes it because the turn will never reach after_turn.
+    assert len(closes) == (0 if verdict == "halt" else 1)
+    if closes:
+        assert closes[0]["activity_id"] == f"{mw._run_id}-wf"
+
+
+async def test_workflow_started_approval_waits_then_proceeds(mw, client: FakeClient) -> None:
+    client.verdicts = {"chat": {"verdict": "require_approval", "approval_id": "apr_wf"}}
+    client.approval_script = [{}, {"action": "allow"}]
+    await mw.before_turn(goal="g")
+    assert [p["approval_id"] for p in client.polls] == ["apr_wf", "apr_wf"]
+    assert client.of_type("WorkflowFailed") == []
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [{"action": "block", "reason": "not today"}, {"expired": True}],
+    ids=["rejected", "expired"],
+)
+async def test_workflow_started_approval_not_granted_ends_the_turn(
+    mw, client: FakeClient, answer: dict
+) -> None:
+    client.verdicts = {"chat": "require_approval"}
+    client.approval_script = [answer]
+    with pytest.raises(Denied):
+        await mw.before_turn(goal="g")
+    assert len(client.of_type("WorkflowFailed")) == 1
+
+
+async def test_after_turn_does_not_close_a_turn_stopped_at_start_twice(
+    mw, client: FakeClient
+) -> None:
+    """A host that calls after_turn from its finally must not add a terminal
+    WorkflowCompleted to a run already stopped and closed at start."""
+    client.verdicts = {"chat": "block"}
+    with pytest.raises(Denied):
+        await mw.before_turn(goal="g")
+    await mw.after_turn()
+    assert client.of_type("WorkflowCompleted") == []
+    assert len(client.of_type("WorkflowFailed")) == 1
+
+
+async def test_workflow_started_client_fail_open_proceeds(mw, client: FakeClient) -> None:
+    client.fail_open = True
+    await mw.before_turn(goal="g")  # no Core answer under fail_open: the turn runs
+
+
 # ── SignalReceived ──────────────────────────────────────────────────
 
 

@@ -172,6 +172,7 @@ class OpenBoxCitadelMiddleware:
         self._workflow_id = ""
         self._run_id = ""
         self._workflow_type = "chat"
+        self._stopped_at_start = False
 
     # ── layer 2 ─────────────────────────────────────────────────────
 
@@ -432,15 +433,40 @@ class OpenBoxCitadelMiddleware:
 
         # WorkflowStarted carries an activity id of its own, so the workflow has
         # an anchor node on the timeline rather than a bare marker.
-        await self._evaluate(
+        activity_id = f"{self._run_id}-wf"
+        self._stopped_at_start = False
+        response = await self._evaluate(
             build_event(
                 self,
                 "WorkflowStarted",
-                f"{self._run_id}-wf",
+                activity_id,
                 workflow_type,
                 activity_input=[{"goal": goal}],
             )
         )
+        if response is None:
+            return
+        # Enforced like any other verdict: a session-level BLOCK or HALT, or a
+        # policy keyed on WorkflowStarted, must stop the turn before it runs.
+        polling = False
+        try:
+            result = enforce_verdict(response, "workflow_started")
+            if result.requires_hitl:
+                from openbox_citadel.hitl import poll_approval_or_halt
+
+                polling = True
+                await poll_approval_or_halt(self, activity_id, workflow_type, result.approval_id)
+        except BaseException as exc:
+            # The turn will not run, and README's host calls after_turn only
+            # once before_turn has returned, so close the run here. A HALT
+            # verdict has already terminated it on Core; any other stop (a
+            # BLOCK, failed guardrails, a rejected or expired approval) has not.
+            self._stopped_at_start = True
+            if polling or not isinstance(exc, GovernanceHaltError):
+                from openbox_citadel.events import send_orphan_closure
+
+                await send_orphan_closure(self, "WorkflowFailed", activity_id, workflow_type, exc)
+            raise self._denial(exc) from exc
 
     async def signal(
         self,
@@ -537,6 +563,9 @@ class OpenBoxCitadelMiddleware:
         the conventional name for anything reading the raw event stream.
         """
         try:
+            if self._stopped_at_start:
+                # before_turn stopped the run and already closed it.
+                return
             await self._close_dangling()
             serialized = safe_serialize({"result": output}) if output is not None else None
             if error is not None or status != "completed":

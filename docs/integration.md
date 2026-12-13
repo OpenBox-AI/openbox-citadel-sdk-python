@@ -221,6 +221,12 @@ and in the same `finally` that already dispatches persistence:
 `goal` is what drift detection compares the run against; omit it and
 `goal_drifted` is never evaluated.
 
+`before_turn()` enforces the WorkflowStarted verdict. A BLOCK or HALT raises
+`deny_exc` (or `halt_exc` for a HALT), and a REQUIRE_APPROVAL waits for the
+human decision first, so a session-level policy stops the turn before any model
+or tool call. A stopped start is already closed on Core, and a later
+`after_turn()` for it sends nothing.
+
 `after_turn()` unregisters the span buffer from a `finally`, so a failing
 terminal send cannot leak it for the life of the process.
 
