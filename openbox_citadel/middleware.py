@@ -50,7 +50,7 @@ CORE_ENV_PREFIX = "OPENBOX_CITADEL"
 
 SDK_ENGINE = "citadel"
 SDK_LANGUAGE = "python"
-SDK_VERSION = "0.2.0"
+SDK_VERSION = "0.2.1"
 
 TASK_QUEUE = "citadel"
 """Framework identifier. The live server accepts any string and new frameworks
