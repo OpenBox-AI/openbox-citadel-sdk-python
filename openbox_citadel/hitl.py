@@ -19,7 +19,6 @@ from openbox_citadel.types import patch_from, with_patch_hint
 from openbox_citadel.verdict import (
     GovernanceHaltError,
     format_activity_rejected_message,
-    verdict_from_string,
 )
 
 if TYPE_CHECKING:
@@ -55,21 +54,27 @@ async def poll_approval_or_halt(
             await asyncio.sleep(interval)
             continue
 
+        # The client's `decision` is the base SDK's exact parse of the answer
+        # (`action` before `verdict`, exact spelling only). None — nothing
+        # decided, or an answer that is not exactly a decision ("rejected",
+        # " block", "Allow") — keeps polling. The raw body is never re-read.
+        arm = response.get("decision")
+        if arm == "allow":
+            # Checked before `expired`: an allow that arrives with the expiry
+            # flag was decided before the approval expired, so it stands
+            # (PROD-1246; the base ApprovalPoller does the same).
+            return
+
         if response.get("expired"):
             raise GovernanceHaltError(
                 f"Approval expired for activity {activity_type} "
                 f"(workflow_id={mw._workflow_id}, activity_id={activity_id})"
             )
 
-        raw = response.get("arm") or response.get("verdict") or response.get("action")
-        if not isinstance(raw, str) or not raw.strip():
+        if arm is None:
             # Still pending. This is the guard: an absent decision is not an allow.
             await asyncio.sleep(interval)
             continue
-
-        arm = verdict_from_string(raw)
-        if arm == "allow":
-            return
         if arm in ("block", "halt"):
             # Terminal. A human said no, and that is not something to retry
             # around. The directive still rides along, because "denied, but this

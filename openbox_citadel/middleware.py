@@ -27,6 +27,7 @@ from openbox_citadel.verdict import (
     GovernanceBlockedError,
     GovernanceError,
     GovernanceHaltError,
+    GovernanceRefusedError,
     enforce_verdict,
 )
 
@@ -128,6 +129,21 @@ class OpenBoxCitadelMiddlewareOptions:
     instrument_file_io: bool = False
     sqlalchemy_engine: Any = None
     on_verdict: Callable[[str, Any], None] | None = None
+    """Called with `(activity_type, response)` for every evaluated event.
+
+    A fail-open is reported too, as `FAIL_OPEN_VERDICT` (`fallback_used: True`):
+    the action ran without a policy decision, and a tracer must see that.
+    """
+
+
+FAIL_OPEN_VERDICT: dict[str, Any] = {
+    "verdict": "allow",
+    "fallback_used": True,
+    "reason": "OpenBox governance unavailable — action allowed without policy "
+    "evaluation (fail_open)",
+}
+"""What `on_verdict` receives when `fail_open` let an action run unevaluated.
+The cause is in the ERROR log the client writes at the same moment."""
 
 
 class OpenBoxCitadelMiddleware:
@@ -141,7 +157,6 @@ class OpenBoxCitadelMiddleware:
             api_key=options.api_key,
             timeout=options.governance_timeout,
             on_api_error=options.on_api_error,
-            fail_hard_on_auth_error=options.config.fail_hard_on_auth_error,
             agent_did=options.agent_did,
             agent_private_key=options.agent_private_key,
             workload_private_key=options.workload_private_key,
@@ -157,6 +172,7 @@ class OpenBoxCitadelMiddleware:
         self._workflow_id = ""
         self._run_id = ""
         self._workflow_type = "chat"
+        self._stopped_at_start = False
 
     # ── layer 2 ─────────────────────────────────────────────────────
 
@@ -417,15 +433,40 @@ class OpenBoxCitadelMiddleware:
 
         # WorkflowStarted carries an activity id of its own, so the workflow has
         # an anchor node on the timeline rather than a bare marker.
-        await self._evaluate(
+        activity_id = f"{self._run_id}-wf"
+        self._stopped_at_start = False
+        response = await self._evaluate(
             build_event(
                 self,
                 "WorkflowStarted",
-                f"{self._run_id}-wf",
+                activity_id,
                 workflow_type,
                 activity_input=[{"goal": goal}],
             )
         )
+        if response is None:
+            return
+        # Enforced like any other verdict: a session-level BLOCK or HALT, or a
+        # policy keyed on WorkflowStarted, must stop the turn before it runs.
+        polling = False
+        try:
+            result = enforce_verdict(response, "workflow_started")
+            if result.requires_hitl:
+                from openbox_citadel.hitl import poll_approval_or_halt
+
+                polling = True
+                await poll_approval_or_halt(self, activity_id, workflow_type, result.approval_id)
+        except BaseException as exc:
+            # The turn will not run, and README's host calls after_turn only
+            # once before_turn has returned, so close the run here. A HALT
+            # verdict has already terminated it on Core; any other stop (a
+            # BLOCK, failed guardrails, a rejected or expired approval) has not.
+            self._stopped_at_start = True
+            if polling or not isinstance(exc, GovernanceHaltError):
+                from openbox_citadel.events import send_orphan_closure
+
+                await send_orphan_closure(self, "WorkflowFailed", activity_id, workflow_type, exc)
+            raise self._denial(exc) from exc
 
     async def signal(
         self,
@@ -522,6 +563,9 @@ class OpenBoxCitadelMiddleware:
         the conventional name for anything reading the raw event stream.
         """
         try:
+            if self._stopped_at_start:
+                # before_turn stopped the run and already closed it.
+                return
             await self._close_dangling()
             serialized = safe_serialize({"result": output}) if output is not None else None
             if error is not None or status != "completed":
@@ -623,11 +667,21 @@ class OpenBoxCitadelMiddleware:
     # ── plumbing ────────────────────────────────────────────────────
 
     async def _evaluate(self, event: dict[str, Any]) -> Any:
-        response = await self._client.evaluate(event)
-        if response is not None and self._options.on_verdict is not None:
+        try:
+            response = await self._client.evaluate(event)
+        except GovernanceRefusedError as exc:
+            # A refusal is a block like any other, so the host gets its own
+            # `deny_exc`, never an OpenBox type, at every call site at once.
+            if self._options.deny_exc is None:
+                raise
+            raise self._options.deny_exc(str(exc)) from exc
+        if self._options.on_verdict is not None:
+            # None is a fail-open: the action runs without a policy decision.
+            # The hook still hears about it, so a bypass is never silent.
+            reported = response if response is not None else dict(FAIL_OPEN_VERDICT)
             try:
                 self._options.on_verdict(
-                    event.get("activity_type") or event.get("event_type", ""), response
+                    event.get("activity_type") or event.get("event_type", ""), reported
                 )
             except Exception:  # a tracer must never fail the action it observes
                 logger.warning("on_verdict hook raised; ignoring", exc_info=True)
@@ -655,4 +709,9 @@ class OpenBoxCitadelMiddleware:
         return GovernanceBlockedError("block", str(cause))
 
 
-__all__ = ["TASK_QUEUE", "OpenBoxCitadelMiddleware", "OpenBoxCitadelMiddlewareOptions"]
+__all__ = [
+    "FAIL_OPEN_VERDICT",
+    "TASK_QUEUE",
+    "OpenBoxCitadelMiddleware",
+    "OpenBoxCitadelMiddlewareOptions",
+]
