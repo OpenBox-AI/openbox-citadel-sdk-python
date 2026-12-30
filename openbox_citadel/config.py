@@ -2,9 +2,21 @@
 
 from __future__ import annotations
 
+import warnings
 from dataclasses import dataclass, field
 
 DEFAULT_APPROVAL_MAX_WAIT_SECONDS = 75.0
+
+
+def warn_fail_hard_on_auth_error_ignored(stacklevel: int) -> None:
+    warnings.warn(
+        "fail_hard_on_auth_error=False no longer has any effect: a rejected "
+        "credential, like any other refusal from OpenBox Core (HTTP 401/402/403), "
+        "now always blocks, whatever on_api_error says. Remove the option; it "
+        "will be dropped in a future release.",
+        DeprecationWarning,
+        stacklevel=stacklevel,
+    )
 
 
 @dataclass
@@ -23,18 +35,19 @@ class GovernanceConfig:
     send_tool_start_event: bool = True
     send_tool_end_event: bool = True
     fail_hard_on_auth_error: bool = True
-    """Whether a rejected credential fails the run regardless of `on_api_error`.
+    """Deprecated, and no longer has any effect. Setting it to `False` warns.
 
-    Default on, and the default is the safe one. `fail_open` exists for the case
-    where OpenBox is *unreachable* — a network blip should not take Citadel down
-    with it. A 401 is a different fact: the key is revoked, expired or wrong, and
-    it will stay wrong on retry. Treating it as a transient error means a revoked
-    key silently downgrades every agent to ungoverned, which is the one outcome a
-    governance layer must never produce quietly.
+    A rejected credential always fails the action, whatever `on_api_error` says,
+    and so does every other refusal from Core: HTTP 401/402/403, or a body with
+    `refusal: true` (a used-up evaluation quota, an invalid licence). The host
+    receives it as `deny_exc`, carrying Core's message and `refusal_reason`.
 
-    Turn it off only with a reason — a staged key rotation where a window of
-    ungoverned execution is preferred to an outage, say — and know that is the
-    trade you are making.
+    `fail_open` exists for the case where OpenBox is *unreachable*: a network
+    blip should not take Citadel down with it. A refusal is a different fact.
+    The key is revoked or the quota is spent, and it stays that way on retry.
+    This option used to let a rejected credential downgrade every agent to
+    ungoverned; that window is now closed. Kept only so existing configs still
+    construct.
     """
 
     send_signal_events: bool = True
@@ -68,5 +81,14 @@ class GovernanceConfig:
     already declares its own `kind`, `method` and `url`.
     """
 
+    def __post_init__(self) -> None:
+        if not self.fail_hard_on_auth_error:
+            warn_fail_hard_on_auth_error_ignored(stacklevel=4)
 
-__all__ = ["DEFAULT_APPROVAL_MAX_WAIT_SECONDS", "GovernanceConfig", "HITLConfig"]
+
+__all__ = [
+    "DEFAULT_APPROVAL_MAX_WAIT_SECONDS",
+    "GovernanceConfig",
+    "HITLConfig",
+    "warn_fail_hard_on_auth_error_ignored",
+]

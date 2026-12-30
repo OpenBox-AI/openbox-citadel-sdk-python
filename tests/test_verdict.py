@@ -38,11 +38,15 @@ def test_verdict_normalization(raw, expected) -> None:
     assert verdict_from_string(raw) == expected
 
 
-def test_arm_wins_over_verdict() -> None:
-    """Core sends both; `arm` is authoritative. Reading only `verdict` silently
-    downgrades every non-allow decision."""
+def test_the_base_verdict_wins_over_arm() -> None:
+    """`verdict` is the base SDK's exact parse (GovernanceClient.evaluate sets
+    it); Core does not send `arm`, so `arm` is read only when `verdict` is
+    absent and never outranks it."""
+    with pytest.raises(GovernanceBlockedError):
+        enforce_verdict({"verdict": "block", "arm": "allow"}, "tool_start")
+    assert enforce_verdict({"verdict": "allow", "arm": "halt"}, "tool_start").requires_hitl is False
     with pytest.raises(GovernanceHaltError):
-        enforce_verdict({"arm": "halt", "verdict": "allow"}, "tool_start")
+        enforce_verdict({"arm": "halt"}, "tool_start")  # no verdict: arm is the fallback
 
 
 def test_monitor_and_constrain_proceed() -> None:

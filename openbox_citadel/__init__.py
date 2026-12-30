@@ -65,6 +65,7 @@ from openbox_citadel.types import (
 from openbox_citadel.verdict import (
     GovernanceBlockedError,
     GovernanceHaltError,
+    GovernanceRefusedError,
     GuardrailsValidationError,
     VerdictResult,
     enforce_verdict,
@@ -87,6 +88,7 @@ __all__ = [
     "GovernanceClient",
     "GovernanceConfig",
     "GovernanceHaltError",
+    "GovernanceRefusedError",
     "GuardrailsValidationError",
     "HITLConfig",
     "OpenBoxAuthError",

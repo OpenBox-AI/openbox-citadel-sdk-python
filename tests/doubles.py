@@ -11,26 +11,38 @@ class Denied(Exception):
 
 
 class FakeClient:
-    """Records events; returns scripted verdicts and approval responses."""
+    """Records events; returns scripted verdicts and approval responses.
+
+    Same contract as `GovernanceClient.evaluate`: a Core answer comes back as a
+    dict carrying `verdict` (never only `arm`, which Core does not send), and
+    the client's own fail-open comes back as None (`fail_open = True`). A
+    scripted Core answer with `fallback_used: true` (Core failing closed
+    itself) is passed through as Core's verdict, as the real client does.
+    """
 
     def __init__(self) -> None:
         self.events: list[dict[str, Any]] = []
         self.verdicts: dict[str, Any] = {}
         self.fail = False
+        self.fail_open = False
         self.polls: list[dict[str, Any]] = []
         # A list consumed one entry per poll — lets a test script "pending,
-        # pending, approved" the way a real human decision arrives.
-        self.approval_script: list[dict[str, Any]] = [{"arm": "allow"}]
+        # pending, approved" the way a real human decision arrives. Entries are
+        # Core's approval bodies; `poll_approval` adds the `decision` the real
+        # client derives from them.
+        self.approval_script: list[dict[str, Any]] = [{"action": "allow"}]
         self.redact: Any = None
 
     async def evaluate(self, event: dict[str, Any]) -> Any:
         self.events.append(event)
         if self.fail:
             raise RuntimeError("network down")
+        if self.fail_open:
+            return None
         key = event.get("activity_type") or event.get("event_type")
         scripted = self.verdicts.get(key)
         response: dict[str, Any] = dict(scripted) if isinstance(scripted, dict) else {
-            "arm": scripted or "allow"
+            "verdict": scripted or "allow"
         }
         response.setdefault("reason", "test")
         if self.redact is not None and event.get("event_type") == "ActivityStarted":
@@ -44,10 +56,18 @@ class FakeClient:
     async def poll_approval(self, **kwargs: Any) -> Any:
         self.polls.append(kwargs)
         if not self.approval_script:
-            return {}
-        if len(self.approval_script) == 1:
-            return self.approval_script[0]
-        return self.approval_script.pop(0)
+            answer: dict[str, Any] = {}
+        elif len(self.approval_script) == 1:
+            answer = self.approval_script[0]
+        else:
+            answer = self.approval_script.pop(0)
+        # Same contract as GovernanceClient.poll_approval: the base SDK's exact
+        # parse, as `decision` (None = still pending).
+        from openbox_core.contracts.results import ApprovalResult
+
+        parsed = ApprovalResult.from_dict(answer)
+        decision = parsed.verdict.value if parsed.verdict is not None else None
+        return {**answer, "decision": decision, "expired": parsed.expired}
 
     async def close(self) -> None:
         return None
